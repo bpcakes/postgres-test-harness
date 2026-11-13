@@ -228,6 +228,14 @@ non-durable PostgreSQL runtime settings. Increase the tmpfs cap for larger
 templates or select image-default storage when memory-backed storage is
 inappropriate.
 
+A started container is not treated as a ready server. Within
+`with_startup_timeout`, owned startup waits for Docker to publish the port
+mapping and retries authenticated connections through it. Unpublished ports,
+refused or reset connections, and PostgreSQL's own startup state are
+therefore not failures, which matters when many tests start containers in
+parallel on Docker Desktop. Authentication failures, unsupported server
+versions, and an exited container fail without waiting for the deadline.
+
 The harness does not enable reusable-container mode. Explicit shutdown,
 ordinary process exit, Rust drop, and catchable termination signals remove an
 owned container. No process can react to `SIGKILL` or a host crash; identifying
@@ -243,7 +251,10 @@ export POSTGRES_TEST_ADMIN_URL=\
 cargo test
 ```
 
-External startup validates PostgreSQL 18 and performs an owner-aware,
+External startup connects once, with a ten-second connection deadline, and
+does not wait for the server to become ready; start the server and wait for its
+readiness before starting the harness. It then validates PostgreSQL 18 and
+performs an owner-aware,
 age-bounded stale-database sweep by default. Active, fresh, untagged, and foreign
 databases are skipped. External `shutdown` is intentionally a no-op; call
 `drain_deferred_cleanup` before tearing down the server.

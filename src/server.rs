@@ -65,6 +65,8 @@ const STARTUP_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const STARTUP_STATUS_INTERVAL: Duration = Duration::from_millis(25);
 #[cfg(feature = "containers")]
 const STARTUP_LOG_LIMIT_BYTES: u64 = 64 * 1024;
+#[cfg(feature = "containers")]
+const OWNED_READINESS_OPERATION: &str = "wait for final owned PostgreSQL TCP server";
 // One harness's lifecycle pool may occupy at most one quarter of PostgreSQL's
 // regular connection slots. Separate harnesses and processes do not coordinate
 // this local bound.
@@ -924,16 +926,52 @@ fn wait_for_owned_server(
     profile: OwnedContainerProfile,
     container: &ContainerOwner,
 ) -> Result<AdminClient> {
+    wait_for_owned_server_with(
+        startup_started,
+        startup_timeout,
+        || {
+            container
+                .startup_exit()
+                .map(|exit| container_exit_error(profile, exit))
+        },
+        |attempt_timeout, remaining| {
+            connect_admin_with_setup_timeout(
+                admin_url,
+                operation_timeout,
+                OWNED_READINESS_OPERATION,
+                attempt_timeout,
+                remaining,
+            )
+        },
+        is_permanent_owned_startup_error,
+    )
+}
+
+/// Retry the first owned-server connection until it succeeds, the container
+/// exits, a non-transient error occurs, or the startup deadline passes.
+///
+/// A started container is not yet a reachable server: the image's temporary
+/// initdb server listens only on a Unix socket, and Docker Desktop's port proxy
+/// can accept and then reset TCP connections while forwarding is still being
+/// established. Every such failure is a readiness state inside the deadline.
+#[cfg(feature = "containers")]
+fn wait_for_owned_server_with<C>(
+    startup_started: Instant,
+    startup_timeout: Duration,
+    mut exited: impl FnMut() -> Option<Error>,
+    mut connect: impl FnMut(Duration, Duration) -> Result<C>,
+    is_permanent: impl Fn(&Error) -> bool,
+) -> Result<C> {
     let mut last_error = None;
     loop {
-        if let Some(exit) = container.startup_exit() {
-            return Err(container_exit_error(profile, exit));
+        if let Some(error) = exited() {
+            return Err(error);
         }
 
         let remaining = startup_timeout.saturating_sub(startup_started.elapsed());
         if remaining.as_millis() == 0 {
-            if let Some(exit) = container.startup_exit() {
-                return Err(container_exit_error(profile, exit));
+            if let Some(error) = exited() {
+                return Err(error);
             }
             return Err(last_error.map_or(
                 Error::ContainerStartupTimeout {
@@ -947,14 +985,9 @@ fn wait_for_owned_server(
         }
 
         let attempt_timeout = STARTUP_CONNECT_ATTEMPT_TIMEOUT.min(remaining);
-        match connect_admin_with_setup_timeout(
-            admin_url,
-            operation_timeout,
-            "wait for final owned PostgreSQL TCP server",
-            attempt_timeout,
-            remaining,
-        ) {
+        match connect(attempt_timeout, remaining) {
             Ok(client) => return Ok(client),
+            Err(error) if is_permanent(&error) => return Err(error),
             Err(error) => last_error = Some(error),
         }
 
@@ -963,6 +996,23 @@ fn wait_for_owned_server(
             std::thread::sleep(STARTUP_RETRY_INTERVAL.min(remaining));
         }
     }
+}
+
+/// Whether an owned-server readiness failure can never resolve by waiting.
+///
+/// Only the final server accepts TCP connections, and it starts with the
+/// credentials and `pg_hba.conf` that initdb wrote. An authentication or
+/// authorization rejection (SQLSTATE class 28) through the mapped port is
+/// therefore permanent; retrying it would only report the same failure as a
+/// readiness timeout. Connection refusal, resets, early EOF, connect timeouts,
+/// and `57P03` (`the database system is starting up`) remain retryable.
+#[cfg(feature = "containers")]
+fn is_permanent_owned_startup_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Postgres { source, .. }
+            if source.code().is_some_and(|code| code.code().starts_with("28"))
+    )
 }
 
 #[cfg(feature = "containers")]
@@ -1095,13 +1145,32 @@ fn resolve_started_container_with_retry(
     container: &Container<GenericImage>,
     startup_timeout: Duration,
 ) -> std::result::Result<StartedContainer, testcontainers::TestcontainersError> {
+    poll_started_container(
+        startup_timeout,
+        || resolve_started_container(container),
+        || matches!(container.is_running(), Ok(false)),
+    )
+}
+
+/// Poll the started container's host and published port until both resolve.
+///
+/// Docker can report a container as started before `NetworkSettings.Ports` is
+/// populated, which Testcontainers reports as `PortNotExposed` after a single
+/// inspect. That is a readiness state, so it is retried until the container
+/// stops or the startup deadline passes; the last error is then returned.
+#[cfg(feature = "containers")]
+fn poll_started_container<T, E>(
+    startup_timeout: Duration,
+    mut resolve: impl FnMut() -> std::result::Result<T, E>,
+    mut stopped: impl FnMut() -> bool,
+) -> std::result::Result<T, E> {
     let started = Instant::now();
     loop {
-        match resolve_started_container(container) {
+        match resolve() {
             Ok(container) => return Ok(container),
             Err(error) if started.elapsed() >= startup_timeout => return Err(error),
             Err(error) => {
-                if matches!(container.is_running(), Ok(false)) {
+                if stopped() {
                     return Err(error);
                 }
                 std::thread::sleep(
@@ -1210,26 +1279,326 @@ mod template_cache_tests {
 #[cfg(all(test, feature = "containers"))]
 mod tests {
     use std::{
+        cell::Cell,
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
-        thread,
-        time::Duration,
+        thread::{self, JoinHandle},
+        time::{Duration, Instant},
     };
 
     use super::{
-        ContainerCommand, ContainerOwner, ContainerWorker, POSTGRES_INITDB_NO_SYNC,
-        POSTGRES_STORAGE_PATH, ServerInner, begin_owned_container_shutdown, cleanup_queue_limits,
-        combine_cleanup_and_shutdown, combine_startup_and_cleanup, container_request,
-        ipv4_mapped_container_host, map_container_start_error, memory_exhaustion_evidence,
-        per_harness_admin_session_pool_size, storage_exhaustion_evidence,
+        ContainerCommand, ContainerOwner, ContainerWorker, OWNED_READINESS_OPERATION,
+        POSTGRES_INITDB_NO_SYNC, POSTGRES_STORAGE_PATH, ServerInner,
+        begin_owned_container_shutdown, cleanup_queue_limits, combine_cleanup_and_shutdown,
+        combine_startup_and_cleanup, container_request, ipv4_mapped_container_host,
+        is_permanent_owned_startup_error, map_container_start_error, memory_exhaustion_evidence,
+        per_harness_admin_session_pool_size, poll_started_container, storage_exhaustion_evidence,
+        wait_for_owned_server_with,
     };
     use crate::{
-        ConnectionLimits, Error, HarnessConfig, OwnedContainerProfile, admin::AdminDatabaseUrl,
-        admission::DatabaseAdmission, config::ImageReference,
+        ConnectionLimits, Error, HarnessConfig, OwnedContainerProfile,
+        admin::{AdminDatabaseUrl, connect_admin_with_setup_timeout},
+        admission::DatabaseAdmission,
+        config::ImageReference,
     };
+
+    fn transient_connect_error() -> Error {
+        Error::PostgresConnectTimeout {
+            operation: OWNED_READINESS_OPERATION,
+            timeout: Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn port_poll_succeeds_after_transient_unpublished_mappings() {
+        let mut attempts = 0;
+        let port = poll_started_container(
+            Duration::from_secs(5),
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err("port not exposed")
+                } else {
+                    Ok(5432)
+                }
+            },
+            || false,
+        );
+
+        assert_eq!(port, Ok(5432));
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn port_poll_returns_the_last_error_when_the_deadline_passes() {
+        let timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        let mut attempts = 0;
+        let result = poll_started_container::<u16, _>(
+            timeout,
+            || {
+                attempts += 1;
+                Err(attempts)
+            },
+            || false,
+        );
+
+        assert!(started.elapsed() >= timeout);
+        assert!(attempts > 1, "the mapping must be polled more than once");
+        assert_eq!(result, Err(attempts));
+    }
+
+    #[test]
+    fn port_poll_stops_once_the_container_has_stopped() {
+        let started = Instant::now();
+        let mut attempts = 0;
+        let result = poll_started_container::<u16, _>(
+            Duration::from_secs(5),
+            || {
+                attempts += 1;
+                Err("port not exposed")
+            },
+            || true,
+        );
+
+        assert_eq!(result, Err("port not exposed"));
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn owned_readiness_connects_after_transient_failures() {
+        let mut attempts = 0;
+        let client = wait_for_owned_server_with(
+            Instant::now(),
+            Duration::from_secs(5),
+            || None,
+            |_, _| {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(transient_connect_error())
+                } else {
+                    Ok("connected")
+                }
+            },
+            is_permanent_owned_startup_error,
+        )
+        .unwrap();
+
+        assert_eq!(client, "connected");
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn owned_readiness_reports_the_last_failure_when_the_deadline_passes() {
+        let timeout = Duration::from_millis(100);
+        let mut attempts = 0;
+        let error = wait_for_owned_server_with::<()>(
+            Instant::now(),
+            timeout,
+            || None,
+            |attempt_timeout, remaining| {
+                assert!(attempt_timeout <= remaining);
+                attempts += 1;
+                Err(transient_connect_error())
+            },
+            is_permanent_owned_startup_error,
+        )
+        .unwrap_err();
+
+        assert!(attempts > 1, "transient failures must be retried");
+        assert!(
+            matches!(
+                &error,
+                Error::ContainerReadinessTimeout { timeout: reported, source }
+                    if *reported == timeout
+                        && matches!(**source, Error::PostgresConnectTimeout { .. })
+            ),
+            "unexpected readiness error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn owned_readiness_without_any_attempt_reports_the_startup_timeout() {
+        let error = wait_for_owned_server_with::<()>(
+            Instant::now(),
+            Duration::ZERO,
+            || None,
+            |_, _| panic!("an expired deadline must not attempt a connection"),
+            is_permanent_owned_startup_error,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::ContainerStartupTimeout { timeout } if timeout.is_zero()
+        ));
+    }
+
+    #[test]
+    fn owned_readiness_does_not_retry_a_permanent_failure() {
+        let started = Instant::now();
+        let mut attempts = 0;
+        let error = wait_for_owned_server_with::<()>(
+            Instant::now(),
+            Duration::from_secs(5),
+            || None,
+            |_, _| {
+                attempts += 1;
+                Err(Error::ContainerWorkerStopped)
+            },
+            |error| matches!(error, Error::ContainerWorkerStopped),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::ContainerWorkerStopped));
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn owned_readiness_stops_when_the_container_exits() {
+        let attempts = Cell::new(0);
+        let error = wait_for_owned_server_with::<()>(
+            Instant::now(),
+            Duration::from_secs(5),
+            || {
+                (attempts.get() >= 2)
+                    .then_some(Error::ContainerExitedBeforeReady { exit_code: Some(1) })
+            },
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Err(transient_connect_error())
+            },
+            is_permanent_owned_startup_error,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::ContainerExitedBeforeReady { exit_code: Some(1) }
+        ));
+        assert_eq!(attempts.get(), 2);
+    }
+
+    /// Accept one TCP connection on a loopback port and hand it to `respond`,
+    /// standing in for a PostgreSQL server or Docker's port proxy.
+    fn fake_server(
+        respond: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (AdminDatabaseUrl, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            respond(stream);
+        });
+        (loopback_admin_url(port), handle)
+    }
+
+    fn loopback_admin_url(port: u16) -> AdminDatabaseUrl {
+        AdminDatabaseUrl::parse(&format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable"
+        ))
+        .unwrap()
+    }
+
+    /// Read the client's startup packet and reply with a FATAL ErrorResponse.
+    fn reject_startup(mut stream: TcpStream, code: &str, message: &str) {
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+        stream.read_exact(&mut startup).unwrap();
+
+        let mut fields = Vec::new();
+        for (field, value) in [
+            (b'S', "FATAL"),
+            (b'V', "FATAL"),
+            (b'C', code),
+            (b'M', message),
+        ] {
+            fields.push(field);
+            fields.extend_from_slice(value.as_bytes());
+            fields.push(0);
+        }
+        fields.push(0);
+        let mut response = vec![b'E'];
+        response.extend_from_slice(&u32::try_from(fields.len() + 4).unwrap().to_be_bytes());
+        response.extend_from_slice(&fields);
+        stream.write_all(&response).unwrap();
+    }
+
+    fn readiness_attempt_error(admin_url: &AdminDatabaseUrl) -> Error {
+        match connect_admin_with_setup_timeout(
+            admin_url,
+            Duration::from_secs(5),
+            OWNED_READINESS_OPERATION,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ) {
+            Ok(_) => panic!("the fake server must reject the readiness attempt"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn authentication_rejection_is_a_permanent_owned_startup_error() {
+        let (admin_url, server) = fake_server(|stream| {
+            reject_startup(
+                stream,
+                "28P01",
+                "password authentication failed for user \"postgres\"",
+            );
+        });
+        let error = readiness_attempt_error(&admin_url);
+        server.join().unwrap();
+
+        assert!(
+            is_permanent_owned_startup_error(&error),
+            "authentication failure must fail fast: {error:?}"
+        );
+    }
+
+    #[test]
+    fn server_starting_up_is_a_transient_owned_startup_error() {
+        let (admin_url, server) = fake_server(|stream| {
+            reject_startup(stream, "57P03", "the database system is starting up");
+        });
+        let error = readiness_attempt_error(&admin_url);
+        server.join().unwrap();
+
+        assert!(matches!(error, Error::Postgres { .. }), "{error:?}");
+        assert!(!is_permanent_owned_startup_error(&error));
+    }
+
+    #[test]
+    fn proxy_reset_before_forwarding_is_a_transient_owned_startup_error() {
+        // Docker Desktop's port proxy can accept the TCP connection and close
+        // it before forwarding to the container is established.
+        let (admin_url, server) = fake_server(drop);
+        let error = readiness_attempt_error(&admin_url);
+        server.join().unwrap();
+
+        assert!(matches!(error, Error::Postgres { .. }), "{error:?}");
+        assert!(!is_permanent_owned_startup_error(&error));
+    }
+
+    #[test]
+    fn refused_connection_is_a_transient_owned_startup_error() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = readiness_attempt_error(&loopback_admin_url(port));
+
+        assert!(matches!(error, Error::Postgres { .. }), "{error:?}");
+        assert!(!is_permanent_owned_startup_error(&error));
+    }
 
     fn test_container_owner(
         work: impl FnOnce(mpsc::Receiver<ContainerCommand>) -> super::RemovalResult + Send + 'static,

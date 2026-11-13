@@ -339,6 +339,36 @@ readiness. Owned startup instead retries authenticated connections through the
 mapped TCP port within `with_startup_timeout`; the successful connection is then
 used for PostgreSQL 18 validation and the owner lock.
 
+Both readiness steps tolerate an engine that is slower to expose the container
+than to start it, which is common on Docker Desktop when many test processes
+or threads start containers at once:
+
+- Docker can report a started container before it publishes the port mapping.
+  The harness polls the mapping every 25 ms until it appears, the container
+  stops, or the startup deadline passes. Only then does the last error become
+  `Error::ContainerStart`, or `Error::ContainerStartupTimeout` if the caller's
+  deadline passed first.
+- Docker Desktop's port proxy can accept a TCP connection and reset it while
+  forwarding is still being established. Connection refusal, resets, early
+  EOF, 250 ms per-attempt connect timeouts, and SQLSTATE `57P03` (the
+  database system is starting up) are retried every 25 ms. When the deadline
+  passes, `Error::ContainerReadinessTimeout` carries the last attempt's error.
+- An authentication or authorization rejection (SQLSTATE class `28`) cannot be
+  a readiness state: only the final server accepts TCP connections, and it
+  starts with the credentials written by initdb. It fails immediately, as do an
+  exited container and the PostgreSQL 18 and `uuidv7()` validations that follow
+  the first connection.
+
+External servers are not retried. External startup makes one connection
+attempt with the ten-second administrative connection deadline, so an
+unreachable or mistyped URL fails promptly instead of after a startup budget.
+Wait for an external server's readiness, for example with `pg_isready`, before
+starting the harness.
+
+The ignored lifecycle test `many_simultaneous_owned_starts_all_become_ready`
+starts 48 owned harnesses at once, or `POSTGRES_TEST_HARNESS_STRESS_STARTS`
+harnesses, and requires every one to become ready.
+
 Cleanup after an expired startup deadline is awaited before the error returns,
 so the deadline does not abandon a partially created container. If that cleanup
 also fails, the returned error preserves both the startup failure and the

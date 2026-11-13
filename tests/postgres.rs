@@ -2136,6 +2136,67 @@ async fn startup_timeout_eventually_removes_a_partially_started_container() {
     wait_until_project_containers_are_absent(PROJECT).await;
 }
 
+/// Many test binaries commonly start one owned harness per test in parallel.
+/// Docker Desktop can then report a container as started before its port
+/// mapping is published or forwarded; startup must absorb that delay within
+/// the startup deadline instead of failing with `ContainerStart` or a first
+/// connection reset.
+///
+/// Override the number of simultaneous starts with
+/// `POSTGRES_TEST_HARNESS_STRESS_STARTS`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a local Docker-compatible daemon and cached postgres:18 image"]
+async fn many_simultaneous_owned_starts_all_become_ready() {
+    const PROJECT: &str = "stress_it";
+    let starts = std::env::var("POSTGRES_TEST_HARNESS_STRESS_STARTS")
+        .ok()
+        .map_or(48, |value| {
+            value
+                .parse::<usize>()
+                .expect("POSTGRES_TEST_HARNESS_STRESS_STARTS must be a count")
+        });
+    let started = Instant::now();
+    let tasks = (0..starts)
+        .map(|_| {
+            tokio::spawn(async {
+                let harness = PostgresHarness::start(
+                    HarnessConfig::new(PROJECT)?
+                        .with_connection_budget(4)?
+                        .with_cleanup_on_start(false),
+                )
+                .await?;
+                execute(harness.admin_database_url().to_owned(), "SELECT 1").await?;
+                Ok::<_, BoxError>(harness)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut harnesses = Vec::with_capacity(starts);
+    let mut failures = Vec::new();
+    for task in tasks {
+        match task.await.expect("startup task must not panic") {
+            Ok(harness) => harnesses.push(harness),
+            Err(error) => failures.push(format!("{error:?}")),
+        }
+    }
+    let elapsed = started.elapsed();
+    for harness in harnesses {
+        harness
+            .shutdown()
+            .await
+            .expect("remove owned PostgreSQL container");
+    }
+    wait_until_project_containers_are_absent(PROJECT).await;
+
+    assert!(
+        failures.is_empty(),
+        "{} of {starts} simultaneous owned starts failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    eprintln!("{starts} simultaneous owned starts became ready in {elapsed:?}");
+}
+
 struct TemporaryImageTag(String);
 
 impl Drop for TemporaryImageTag {

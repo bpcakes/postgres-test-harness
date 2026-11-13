@@ -193,6 +193,7 @@ impl ServerInner {
                 &config.project,
                 &run_id,
                 config.startup_timeout,
+                StartupDeadline::new(startup_started, config.startup_timeout),
             )?;
             let owner_lock = wait_for_owned_server(
                 &admin_url,
@@ -705,6 +706,7 @@ impl ContainerOwner {
         project: &ProjectName,
         run_id: &str,
         startup_timeout: Duration,
+        startup_deadline: StartupDeadline,
     ) -> Result<(Arc<Self>, AdminDatabaseUrl)> {
         let (started_sender, started_receiver) = mpsc::sync_channel(1);
         let (shutdown_sender, shutdown_receiver) = mpsc::channel();
@@ -731,7 +733,7 @@ impl ContainerOwner {
                         return Ok(());
                     }
                 };
-                let started = resolve_started_container_with_retry(&container, startup_timeout);
+                let started = resolve_started_container_with_retry(&container, startup_deadline);
                 if started_sender.send(started).is_err() {
                     return container.rm();
                 }
@@ -751,7 +753,7 @@ impl ContainerOwner {
             })
             .map_err(|source| Error::ContainerWorkerStart { source })?;
 
-        let started = match started_receiver.recv_timeout(startup_timeout) {
+        let started = match started_receiver.recv_timeout(startup_deadline.remaining()) {
             Ok(Ok(started)) => started,
             Ok(Err(source)) => {
                 drop(started_receiver);
@@ -1143,13 +1145,40 @@ fn resolve_started_container(
 #[cfg(feature = "containers")]
 fn resolve_started_container_with_retry(
     container: &Container<GenericImage>,
-    startup_timeout: Duration,
+    startup_deadline: StartupDeadline,
 ) -> std::result::Result<StartedContainer, testcontainers::TestcontainersError> {
     poll_started_container(
-        startup_timeout,
+        startup_deadline,
         || resolve_started_container(container),
         || matches!(container.is_running(), Ok(false)),
     )
+}
+
+/// The single owned-startup deadline, anchored when startup begins.
+///
+/// The caller's wait and the container worker's port poll share it, so the
+/// worker stops polling when the caller gives up and the caller's cleanup join
+/// does not wait for a later, worker-local deadline. `None` means the deadline
+/// is beyond what `Instant` can represent.
+#[cfg(feature = "containers")]
+#[derive(Clone, Copy, Debug)]
+struct StartupDeadline(Option<Instant>);
+
+#[cfg(feature = "containers")]
+impl StartupDeadline {
+    fn new(started: Instant, timeout: Duration) -> Self {
+        Self(started.checked_add(timeout))
+    }
+
+    fn remaining(self) -> Duration {
+        self.0.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        })
+    }
+
+    fn has_passed(self) -> bool {
+        self.remaining().is_zero()
+    }
 }
 
 /// Poll the started container's host and published port until both resolve.
@@ -1160,22 +1189,16 @@ fn resolve_started_container_with_retry(
 /// stops or the startup deadline passes; the last error is then returned.
 #[cfg(feature = "containers")]
 fn poll_started_container<T, E>(
-    startup_timeout: Duration,
+    startup_deadline: StartupDeadline,
     mut resolve: impl FnMut() -> std::result::Result<T, E>,
     mut stopped: impl FnMut() -> bool,
 ) -> std::result::Result<T, E> {
-    let started = Instant::now();
     loop {
         match resolve() {
             Ok(container) => return Ok(container),
-            Err(error) if started.elapsed() >= startup_timeout => return Err(error),
-            Err(error) => {
-                if stopped() {
-                    return Err(error);
-                }
-                std::thread::sleep(
-                    STARTUP_RETRY_INTERVAL.min(startup_timeout.saturating_sub(started.elapsed())),
-                );
+            Err(error) if startup_deadline.has_passed() || stopped() => return Err(error),
+            Err(_) => {
+                std::thread::sleep(STARTUP_RETRY_INTERVAL.min(startup_deadline.remaining()));
             }
         }
     }
@@ -1293,7 +1316,7 @@ mod tests {
 
     use super::{
         ContainerCommand, ContainerOwner, ContainerWorker, OWNED_READINESS_OPERATION,
-        POSTGRES_INITDB_NO_SYNC, POSTGRES_STORAGE_PATH, ServerInner,
+        POSTGRES_INITDB_NO_SYNC, POSTGRES_STORAGE_PATH, ServerInner, StartupDeadline,
         begin_owned_container_shutdown, cleanup_queue_limits, combine_cleanup_and_shutdown,
         combine_startup_and_cleanup, container_request, ipv4_mapped_container_host,
         is_permanent_owned_startup_error, map_container_start_error, memory_exhaustion_evidence,
@@ -1318,7 +1341,7 @@ mod tests {
     fn port_poll_succeeds_after_transient_unpublished_mappings() {
         let mut attempts = 0;
         let port = poll_started_container(
-            Duration::from_secs(5),
+            StartupDeadline::new(Instant::now(), Duration::from_secs(5)),
             || {
                 attempts += 1;
                 if attempts <= 3 {
@@ -1340,7 +1363,7 @@ mod tests {
         let started = Instant::now();
         let mut attempts = 0;
         let result = poll_started_container::<u16, _>(
-            timeout,
+            StartupDeadline::new(started, timeout),
             || {
                 attempts += 1;
                 Err(attempts)
@@ -1358,7 +1381,7 @@ mod tests {
         let started = Instant::now();
         let mut attempts = 0;
         let result = poll_started_container::<u16, _>(
-            Duration::from_secs(5),
+            StartupDeadline::new(started, Duration::from_secs(5)),
             || {
                 attempts += 1;
                 Err("port not exposed")
@@ -1369,6 +1392,35 @@ mod tests {
         assert_eq!(result, Err("port not exposed"));
         assert_eq!(attempts, 1);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn port_poll_honors_a_deadline_anchored_before_the_container_started() {
+        // The caller anchors the deadline before Testcontainers creates the
+        // container. Once it has passed, the worker must not start a fresh
+        // per-poll budget that the caller's cleanup join would wait out.
+        let deadline = StartupDeadline::new(Instant::now(), Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(40));
+        let mut attempts = 0;
+        let result = poll_started_container::<u16, _>(
+            deadline,
+            || {
+                attempts += 1;
+                Err("port not exposed")
+            },
+            || false,
+        );
+
+        assert_eq!(result, Err("port not exposed"));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn unrepresentable_startup_deadline_never_passes() {
+        let deadline = StartupDeadline::new(Instant::now(), Duration::MAX);
+
+        assert!(!deadline.has_passed());
+        assert_eq!(deadline.remaining(), Duration::MAX);
     }
 
     #[test]

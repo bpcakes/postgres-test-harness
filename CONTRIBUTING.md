@@ -38,6 +38,10 @@ docker pull postgres:18
 cargo test --locked --test postgres -- --ignored --test-threads=1
 ```
 
+This includes `many_simultaneous_owned_starts_all_become_ready`, which starts
+48 owned containers at once to exercise startup readiness on Docker Desktop.
+CI skips it; set `POSTGRES_TEST_HARNESS_STRESS_STARTS` to change the count.
+
 To exercise the external-only reference adapter, start PostgreSQL 18 with an
 administrative role that can create and drop databases, then run:
 

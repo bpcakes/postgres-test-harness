@@ -48,7 +48,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: docker info
       - run: docker pull postgres:18
-      - run: cargo test --locked --test postgres -- --ignored --test-threads=1
+      # The parallel-start stress test targets Docker Desktop port publishing
+      # and would only measure runner capacity here; run it locally instead.
+      - run: cargo test --locked --test postgres -- --ignored --test-threads=1 --skip many_simultaneous_owned_starts_all_become_ready
 
   external-postgres:
     name: External-only reference adapter

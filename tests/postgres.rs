@@ -2143,7 +2143,8 @@ async fn startup_timeout_eventually_removes_a_partially_started_container() {
 /// connection reset.
 ///
 /// Override the number of simultaneous starts with
-/// `POSTGRES_TEST_HARNESS_STRESS_STARTS`.
+/// `POSTGRES_TEST_HARNESS_STRESS_STARTS`. CI skips this test: on hosted Linux
+/// runners it would measure runner capacity rather than readiness handling.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a local Docker-compatible daemon and cached postgres:18 image"]
 async fn many_simultaneous_owned_starts_all_become_ready() {

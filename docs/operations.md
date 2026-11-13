@@ -345,9 +345,12 @@ or threads start containers at once:
 
 - Docker can report a started container before it publishes the port mapping.
   The harness polls the mapping every 25 ms until it appears, the container
-  stops, or the startup deadline passes. Only then does the last error become
-  `Error::ContainerStart`, or `Error::ContainerStartupTimeout` if the caller's
-  deadline passed first.
+  stops, or the startup deadline passes. Both readiness steps share one
+  deadline, measured from the start of `PostgresHarness::start`, so the
+  container worker stops polling when startup gives up. A stopped container
+  fails with the last lookup error as `Error::ContainerStart`. A mapping that
+  never appears fails with `Error::ContainerStartupTimeout`, or with
+  `Error::ContainerStart` if the final lookup error arrives first.
 - Docker Desktop's port proxy can accept a TCP connection and reset it while
   forwarding is still being established. Connection refusal, resets, early
   EOF, 250 ms per-attempt connect timeouts, and SQLSTATE `57P03` (the
@@ -367,7 +370,10 @@ starting the harness.
 
 The ignored lifecycle test `many_simultaneous_owned_starts_all_become_ready`
 starts 48 owned harnesses at once, or `POSTGRES_TEST_HARNESS_STRESS_STARTS`
-harnesses, and requires every one to become ready.
+harnesses, and requires every one to become ready. It is a local stress check
+for Docker Desktop, where these publishing delays occur; it runs with the
+local lifecycle suite, but CI skips it because on hosted Linux runners it would
+measure runner capacity rather than readiness handling.
 
 Cleanup after an expired startup deadline is awaited before the error returns,
 so the deadline does not abandon a partially created container. If that cleanup

@@ -18,6 +18,6 @@ pub use config::{
 pub use error::{BoxError, DeferredCleanupFailure, Error, Result};
 pub use fingerprint::{FingerprintBuilder, RootSpec, StepSpec, TemplateFingerprint};
 pub use harness::{
-    CleanupReport, DatabaseLease, DatabaseTemplate, PostgresHarness, PrewarmPoolStatus,
-    PrewarmedDatabasePool, cleanup_stale_databases,
+    CleanupReport, DatabaseLease, DatabaseTarget, DatabaseTemplate, PostgresHarness,
+    PrewarmPoolStatus, PrewarmedDatabasePool, cleanup_stale_databases,
 };

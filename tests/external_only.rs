@@ -59,17 +59,36 @@ async fn external_only_lifecycle_works_end_to_end() {
     assert!(harness.is_external());
     assert_eq!(harness.container_id(), None);
 
+    let other = PostgresHarness::start(
+        HarnessConfig::new("other_issuer")
+            .unwrap()
+            .with_admin_database_url(harness.admin_database_url())
+            .with_cleanup_on_start(false),
+    )
+    .await
+    .unwrap();
+    let issuer = &harness;
+    let foreign = &other;
     let template = harness
-        .template(
+        .template_target(
             FingerprintBuilder::new("external-only-lifecycle").finish_root(),
-            |_| async { Ok::<_, BoxError>(()) },
+            |target| async move {
+                assert!(target.is_issued_by(issuer));
+                assert!(!target.is_issued_by(foreign));
+                Ok::<_, BoxError>(())
+            },
         )
         .await
         .expect("create an external-server template");
-    template
+    let lease = template
         .database()
         .await
-        .expect("clone an external-server database")
+        .expect("clone an external-server database");
+    let target = lease.target();
+    assert_eq!(target.database_name(), lease.database_name());
+    assert!(target.is_issued_by(&harness.clone()));
+    assert!(!target.is_issued_by(&other));
+    lease
         .cleanup()
         .await
         .expect("drop the external-server database");

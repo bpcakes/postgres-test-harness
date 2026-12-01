@@ -31,6 +31,31 @@ use crate::{
 
 const DEFAULT_CLEANUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// A database name issued by a specific running harness. An adapter may bind
+/// its preconfigured client to this name without reinterpreting a lease URL.
+/// The target identifies a resource; the lease or initializer owns its lifetime.
+pub struct DatabaseTarget {
+    server: Arc<ServerInner>,
+    name: DatabaseName,
+}
+
+impl DatabaseTarget {
+    /// The PostgreSQL identifier chosen by the provisioner.
+    pub fn database_name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// True for the issuing harness and its clones, including across tasks.
+    /// Two independent harness starts at the same address are distinct issuers.
+    pub fn is_issued_by(&self, harness: &PostgresHarness) -> bool {
+        Arc::ptr_eq(&self.server, &harness.server)
+    }
+
+    fn database_url(&self) -> String {
+        self.server.admin_url.database_url(&self.name)
+    }
+}
+
 /// Process-local owner of a PostgreSQL 18 server and its database capacity.
 #[derive(Clone)]
 pub struct PostgresHarness {
@@ -127,6 +152,22 @@ impl PostgresHarness {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = std::result::Result<(), BoxError>>,
     {
+        self.template_target(spec, |target| initializer(target.database_url()))
+            .await
+    }
+
+    /// Prepare a root template with the provisioner-issued database identity.
+    /// Uses the same cache, locking, cancellation and abort semantics as [`Self::template`].
+    /// The initializer must finish and close its connections before returning.
+    pub async fn template_target<F, Fut>(
+        &self,
+        spec: RootSpec,
+        initializer: F,
+    ) -> Result<DatabaseTemplate>
+    where
+        F: FnOnce(DatabaseTarget) -> Fut,
+        Fut: Future<Output = std::result::Result<(), BoxError>>,
+    {
         get_or_initialize_template(
             self.server.clone(),
             TemplateIdentity::root(spec),
@@ -187,6 +228,22 @@ impl DatabaseTemplate {
     pub async fn derive<F, Fut>(&self, step: StepSpec, initializer: F) -> Result<DatabaseTemplate>
     where
         F: FnOnce(String) -> Fut,
+        Fut: Future<Output = std::result::Result<(), BoxError>>,
+    {
+        self.derive_target(step, |target| initializer(target.database_url()))
+            .await
+    }
+
+    /// Prepare a derived child with the provisioner-issued database identity.
+    /// Uses the same cache, locking, cancellation and abort semantics as [`Self::derive`].
+    /// The initializer must finish and close its connections before returning.
+    pub async fn derive_target<F, Fut>(
+        &self,
+        step: StepSpec,
+        initializer: F,
+    ) -> Result<DatabaseTemplate>
+    where
+        F: FnOnce(DatabaseTarget) -> Fut,
         Fut: Future<Output = std::result::Result<(), BoxError>>,
     {
         get_or_initialize_template(
@@ -755,6 +812,16 @@ impl DatabaseLease {
             .as_str()
     }
 
+    /// The issuer and exact database name for a native client adapter.
+    /// Keeping this value does not retain the lease or postpone cleanup.
+    pub fn target(&self) -> DatabaseTarget {
+        let inner = self.inner.as_ref().expect("lease owns its database");
+        DatabaseTarget {
+            server: inner.server.clone(),
+            name: inner.name.clone(),
+        }
+    }
+
     pub fn database_url(&self) -> &str {
         &self.database_url
     }
@@ -981,7 +1048,7 @@ async fn get_or_initialize_template<F, Fut>(
     initializer: F,
 ) -> Result<DatabaseTemplate>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(DatabaseTarget) -> Fut,
     Fut: Future<Output = std::result::Result<(), BoxError>>,
 {
     let fingerprint = identity.fingerprint();
@@ -1006,14 +1073,14 @@ where
                 let template_lock = match preparation {
                     TemplatePreparation::Ready(template_lock) => template_lock,
                     TemplatePreparation::Initialize(initialization) => {
-                        let database_url = initialization
-                            .server
-                            .admin_url
-                            .database_url(&initialization.name);
+                        let target = DatabaseTarget {
+                            server: initialization.server.clone(),
+                            name: initialization.name.clone(),
+                        };
                         let initialize = initializer
                             .take()
                             .expect("a template caller initializes at most once");
-                        match initialize(database_url).await {
+                        match initialize(target).await {
                             Ok(()) => run_blocking(move || initialization.finish()).await?,
                             Err(initializer) => {
                                 let cleanup = run_blocking(move || initialization.abort()).await;

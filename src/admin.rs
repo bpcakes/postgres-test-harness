@@ -9,7 +9,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio::{runtime::Runtime, task::JoinHandle};
 use tokio_postgres::{NoTls, Row, types::ToSql};
-use url::Url;
+use url::{Position, Url};
 
 use crate::{
     Error, Result, admission::ManagedDatabaseCreationFailure, metadata::ResourceMetadata,
@@ -31,6 +31,8 @@ pub struct AdminDatabaseUrl(Url);
 
 impl AdminDatabaseUrl {
     /// Parse and normalize the same URL accepted by external harness startup.
+    /// With no credentials in the authority, encode a literal `@` in the
+    /// database path or query as `%40` so tokio-postgres reads it as data.
     ///
     /// ```
     /// use postgres_test_harness::AdminDatabaseUrl;
@@ -54,6 +56,13 @@ impl AdminDatabaseUrl {
         if url.path().trim_matches('/').is_empty() {
             return Err(Error::InvalidAdminDatabaseUrl {
                 reason: "the URL must identify an administrative database",
+            });
+        }
+        // tokio-postgres consumes everything up to the first literal '@' as
+        // credentials. That delimiter must occur within the URL authority.
+        if !url[..Position::BeforePath].contains('@') && url[Position::BeforePath..].contains('@') {
+            return Err(Error::InvalidAdminDatabaseUrl {
+                reason: "encode @ outside the authority as %40 when the URL has no credentials in its authority",
             });
         }
         Ok(Self(url))
@@ -1057,6 +1066,35 @@ mod tests {
         let rewritten = admin.database_url(&database);
         assert!(rewritten.contains(database.as_str()));
         assert!(rewritten.contains("application_name=test"));
+    }
+
+    #[test]
+    fn admin_url_keeps_the_native_credential_delimiter_inside_the_authority() {
+        for value in [
+            "postgres://primary.invalid/db@other.invalid/postgres?user=owner",
+            "postgres://primary.invalid/postgres?application_name=tag@other.invalid/db",
+            "postgres://primary.invalid/postgres#tag@other.invalid/db",
+        ] {
+            assert!(matches!(
+                AdminDatabaseUrl::parse(value),
+                Err(Error::InvalidAdminDatabaseUrl { .. })
+            ));
+        }
+
+        for value in [
+            "postgres://primary.invalid/db%40name?user=owner&application_name=tag%40name",
+            "postgres://owner@primary.invalid/db@name?application_name=tag@name",
+        ] {
+            let url = AdminDatabaseUrl::parse(value).unwrap();
+            let config = url.as_str().parse::<tokio_postgres::Config>().unwrap();
+            assert_eq!(
+                config.get_hosts(),
+                &[tokio_postgres::config::Host::Tcp("primary.invalid".into())]
+            );
+            assert_eq!(config.get_dbname(), Some("db@name"));
+            assert_eq!(config.get_user(), Some("owner"));
+            assert_eq!(config.get_application_name(), Some("tag@name"));
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ database for each Rust test. The public API is independent of SQLx, Diesel, and
 `tokio-postgres`, so applications use their normal database client and
 migration entry points.
 
-[crates.io](https://crates.io/crates/postgres-test-harness/0.2.0) ·
-[API documentation](https://docs.rs/postgres-test-harness/0.2.0/postgres_test_harness/) ·
+[crates.io](https://crates.io/crates/postgres-test-harness/0.3.0) ·
+[API documentation](https://docs.rs/postgres-test-harness/0.3.0/postgres_test_harness/) ·
 [CI](https://github.com/bpcakes/postgres-test-harness/actions/workflows/ci.yml) ·
 [reference adapter](examples/downstream_adapter.rs) ·
 [contributing](CONTRIBUTING.md)
@@ -40,7 +40,7 @@ used only by the runnable example:
 
 ```toml
 [dev-dependencies]
-postgres-test-harness = "0.2"
+postgres-test-harness = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-postgres = "0.7"
 ```
@@ -50,7 +50,7 @@ Testcontainers and always use an external server:
 
 ```toml
 [dev-dependencies]
-postgres-test-harness = { version = "0.2", default-features = false }
+postgres-test-harness = { version = "0.3", default-features = false }
 ```
 
 ## Quick start

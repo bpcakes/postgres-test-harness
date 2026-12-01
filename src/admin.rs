@@ -23,11 +23,21 @@ const CLIENT_OPERATION_TIMEOUT_GRACE: Duration = Duration::from_secs(1);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LIFECYCLE_APPLICATION_NAME_PREFIX: &str = "postgres-test-harness lifecycle:";
 
+/// An absolute PostgreSQL URL with an authority host and an administrative
+/// database path. Parsing checks the server URL shape before starting a harness.
+/// The URL can contain credentials. Debug output omits it.
 #[derive(Clone)]
-pub(crate) struct AdminDatabaseUrl(Url);
+pub struct AdminDatabaseUrl(Url);
 
 impl AdminDatabaseUrl {
-    pub(crate) fn parse(value: &str) -> Result<Self> {
+    /// Parse and normalize the same URL accepted by external harness startup.
+    ///
+    /// ```
+    /// use postgres_test_harness::AdminDatabaseUrl;
+    /// assert!(AdminDatabaseUrl::parse("postgres://owner@localhost/postgres").is_ok());
+    /// assert!(AdminDatabaseUrl::parse("postgres://owner@localhost/").is_err());
+    /// ```
+    pub fn parse(value: &str) -> Result<Self> {
         let url = Url::parse(value).map_err(|_| Error::InvalidAdminDatabaseUrl {
             reason: "the value must be an absolute PostgreSQL URL",
         })?;
@@ -49,7 +59,8 @@ impl AdminDatabaseUrl {
         Ok(Self(url))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    /// The normalized connection URL, including any credentials.
+    pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
 
@@ -63,14 +74,7 @@ impl AdminDatabaseUrl {
 
 impl fmt::Debug for AdminDatabaseUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut redacted = self.0.clone();
-        if redacted.password().is_some() {
-            let _ = redacted.set_password(Some("[REDACTED]"));
-        }
-        formatter
-            .debug_tuple("AdminDatabaseUrl")
-            .field(&redacted.as_str())
-            .finish()
+        formatter.write_str("AdminDatabaseUrl([REDACTED])")
     }
 }
 
